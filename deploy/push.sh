@@ -38,6 +38,7 @@ add_env SES_METRIKA_GOAL
 add_env PORTFOLIO_MAX_BOT_TOKEN
 add_env PORTFOLIO_MAX_WEBHOOK_SECRET
 add_env PORTFOLIO_MAX_ADMINS
+add_env PORTFOLIO_METRIKA_TOKEN
 if [[ -s "$ENV_TMP" ]]; then
   "${SSH[@]}" "umask 077; cat > '$APP/.env'" < "$ENV_TMP"
 fi

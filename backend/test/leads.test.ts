@@ -183,17 +183,28 @@ test("кнопка ГОС СЭС шлёт офлайн-цель на счётч�
   }
 });
 
-test("кнопка открывает счётчик с сайта и шлёт цель", async () => {
-  const sent: { text: string; link?: string }[] = [];
+test("кнопка портфолио шлёт офлайн-цель на счётчик сайта", async () => {
+  const sent: { text: string; callback?: string }[] = [];
+  const uploaded: { clientId: string; yclid: string; goal: string }[] = [];
+  const notes: { notification: string; clearButtons?: boolean; text?: string }[] = [];
   const now = 2_000_000;
   const { server, base } = await listen({
     now: () => now,
+    portfolioMetrikaToken: "oauth",
+    uploadPortfolioMetrika: async (visitor) => {
+      uploaded.push(visitor);
+      return true;
+    },
+    answerCallback: async (_token, _callbackId, notification, message) => {
+      notes.push({ notification, clearButtons: message?.clearButtons, text: message?.text });
+      return true;
+    },
     portfolio: {
       token: "token",
       webhookSecret: "hook",
       admins: [7],
-      send: async (_userId, text, link) => {
-        sent.push({ text, link });
+      send: async (_userId, text, callback) => {
+        sent.push({ text, callback });
         return true;
       },
     },
@@ -207,17 +218,39 @@ test("кнопка открывает счётчик с сайта и шлёт �
         phone: "+7 900 000-00-02",
         source: "crm",
         openedAt: now - 11_000,
-        metrika: { goal: "crm-form", pageUrl: "https://gcss-portfolio.ru/" },
+        metrika: { goal: "crm-form", clientId: "1234567890", yclid: "9876543210", pageUrl: "https://gcss-portfolio.ru/" },
       }),
     });
     assert.equal(response.status, 200);
-    const link = sent[0]?.link ?? "";
-    assert.match(link, /\/api\/lead\/portfolio\/goal\?/);
-    const page = await fetch(`${base}${new URL(link).pathname}${new URL(link).search}`);
-    assert.equal(page.status, 200);
-    const html = await page.text();
-    assert.match(html, /mc\.yandex\.ru\/metrika\/tag\.js\?id=112716152/);
-    assert.match(html, /reachGoal',"crm-form"/);
+    const callback = sent[0]?.callback ?? "";
+    assert.match(callback, /^p\.[0-9a-f]{16}\.crm-form\.1234567890\.9876543210$/);
+
+    const click = await fetch(`${base}/api/lead/portfolio/webhook`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-max-bot-api-secret": "hook" },
+      body: JSON.stringify({
+        update_type: "message_callback",
+        callback: { callback_id: "cb1", payload: callback, user: { user_id: 7 } },
+        message: { body: { text: sent[0]?.text ?? "" } },
+      }),
+    });
+    assert.equal(click.status, 200);
+    assert.deepEqual(uploaded, [{ clientId: "1234567890", yclid: "9876543210", goal: "crm-form" }]);
+    assert.equal(notes[0]?.notification, "Отправлено в Метрику");
+    assert.equal(notes[0]?.clearButtons, true);
+
+    const again = await fetch(`${base}/api/lead/portfolio/webhook`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-max-bot-api-secret": "hook" },
+      body: JSON.stringify({
+        update_type: "message_callback",
+        callback: { callback_id: "cb2", payload: callback, user: { user_id: 7 } },
+        message: { body: { text: sent[0]?.text ?? "" } },
+      }),
+    });
+    assert.equal(again.status, 200);
+    assert.equal(uploaded.length, 1);
+    assert.equal(notes[1]?.notification, "Уже отправлено в Метрику");
   } finally {
     server.close();
   }

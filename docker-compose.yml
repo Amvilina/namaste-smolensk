@@ -19,6 +19,7 @@ services:
       PORTFOLIO_MAX_WEBHOOK_SECRET: ${PORTFOLIO_MAX_WEBHOOK_SECRET:-}
       PORTFOLIO_MAX_ADMINS: ${PORTFOLIO_MAX_ADMINS:-}
       PORTFOLIO_MAX_WEBHOOK_URL: https://namaste-smolensk.ru/api/lead/portfolio/webhook
+      PORTFOLIO_METRIKA_TOKEN: ${PORTFOLIO_METRIKA_TOKEN:-}
     volumes:
       - namaste-data:/data
     expose:

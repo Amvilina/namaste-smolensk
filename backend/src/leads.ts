@@ -11,6 +11,7 @@ const METRIKA_GOAL_RE = /^[a-z0-9_-]{1,40}$/i;
 const GOAL_PATH = "/api/lead/portfolio/goal";
 const PUBLIC_ORIGIN = "https://namaste-smolensk.ru";
 const METRIKA_API = "https://api-metrika.yandex.net";
+const PORTFOLIO_GOALS = ["crm-form", "crm-chat"];
 
 const SES_ORIGINS = [
   "https://гос-сэс.рф",
@@ -36,7 +37,7 @@ const PORTFOLIO_ORIGINS = [
 
 type Hit = { n: number; reset: number };
 
-type MetrikaMark = { goal: string; pageUrl: string };
+type MetrikaMark = { goal: string; pageUrl: string; clientId: string; yclid: string };
 
 export type LeadBotDeps = {
   token?: string;
@@ -51,7 +52,9 @@ export type LeadDeps = {
   portfolio?: LeadBotDeps;
   metrikaToken?: string;
   metrikaGoal?: string;
+  portfolioMetrikaToken?: string;
   uploadMetrika?: (visitor: { clientId: string; yclid: string }) => Promise<boolean>;
+  uploadPortfolioMetrika?: (visitor: { clientId: string; yclid: string; goal: string }) => Promise<boolean>;
   answerCallback?: (
     token: string,
     callbackId: string,
@@ -280,14 +283,14 @@ export function subscribeLeads(): void {
     [process.env.SES_MAX_BOT_TOKEN, process.env.SES_MAX_WEBHOOK_SECRET, process.env.SES_MAX_WEBHOOK_URL, true],
     [process.env.PORTFOLIO_MAX_BOT_TOKEN, process.env.PORTFOLIO_MAX_WEBHOOK_SECRET, process.env.PORTFOLIO_MAX_WEBHOOK_URL, false],
   ] as const;
-  for (const [token, secret, hook, ses] of bots) {
+  for (const [token, secret, hook] of bots) {
     if (!token || !secret || !hook) continue;
     void fetch(new URL("/subscriptions", MAX_API), {
       method: "POST",
       headers: { Authorization: token, "Content-Type": "application/json" },
       body: JSON.stringify({
         url: hook,
-        update_types: ses ? ["message_created", "message_callback"] : ["message_created"],
+        update_types: ["message_created", "message_callback"],
         secret,
       }),
     }).catch((error: unknown) => {
@@ -296,6 +299,9 @@ export function subscribeLeads(): void {
   }
   void ensureSesGoal().catch((error: unknown) => {
     console.error("ses metrika goal", error);
+  });
+  void ensurePortfolioGoals().catch((error: unknown) => {
+    console.error("portfolio metrika goal", error);
   });
 }
 
@@ -307,15 +313,24 @@ function sesGoalName(): string {
 async function ensureSesGoal(): Promise<void> {
   const token = (process.env.SES_METRIKA_TOKEN ?? "").trim();
   if (!token) return;
-  const goal = sesGoalName();
+  await ensureGoal(SES_METRIKA_COUNTER, token, sesGoalName());
+}
+
+async function ensurePortfolioGoals(): Promise<void> {
+  const token = (process.env.PORTFOLIO_METRIKA_TOKEN ?? "").trim();
+  if (!token) return;
+  for (const goal of PORTFOLIO_GOALS) await ensureGoal(METRIKA_COUNTER, token, goal);
+}
+
+async function ensureGoal(counter: number, token: string, goal: string): Promise<void> {
   const headers = { Authorization: `OAuth ${token}`, "Content-Type": "application/json" };
-  const listed = await fetch(`${METRIKA_API}/management/v1/counter/${SES_METRIKA_COUNTER}/goals`, { headers });
+  const listed = await fetch(`${METRIKA_API}/management/v1/counter/${counter}/goals`, { headers });
   if (listed.ok) {
     const data = (await listed.json()) as { goals?: { conditions?: { url?: string }[] }[] };
     const exists = (data.goals ?? []).some((item) => (item.conditions ?? []).some((condition) => condition.url === goal));
     if (exists) return;
   }
-  const created = await fetch(`${METRIKA_API}/management/v1/counter/${SES_METRIKA_COUNTER}/goals`, {
+  const created = await fetch(`${METRIKA_API}/management/v1/counter/${counter}/goals`, {
     method: "POST",
     headers,
     body: JSON.stringify({
@@ -333,6 +348,17 @@ async function ensureSesGoal(): Promise<void> {
 }
 
 async function uploadSesGoal(clientId: string, yclid: string, token: string, goal: string): Promise<boolean> {
+  return uploadOfflineGoal(SES_METRIKA_COUNTER, clientId, yclid, token, goal, "ses.csv");
+}
+
+async function uploadOfflineGoal(
+  counter: number,
+  clientId: string,
+  yclid: string,
+  token: string,
+  goal: string,
+  fileName: string,
+): Promise<boolean> {
   const yclidFirst = Boolean(yclid);
   const idCol = yclidFirst ? "Yclid" : "ClientId";
   const idValue = yclidFirst ? yclid : clientId;
@@ -340,9 +366,9 @@ async function uploadSesGoal(clientId: string, yclid: string, token: string, goa
   const dateTime = Math.floor(Date.now() / 1000) - 2;
   const csv = `${idCol},Target,DateTime\n${idValue},${goal},${dateTime}\n`;
   const form = new FormData();
-  form.append("file", new Blob([csv], { type: "text/csv" }), "ses.csv");
+  form.append("file", new Blob([csv], { type: "text/csv" }), fileName);
   const response = await fetch(
-    `${METRIKA_API}/management/v1/counter/${SES_METRIKA_COUNTER}/offline_conversions/upload?client_id_type=${type}`,
+    `${METRIKA_API}/management/v1/counter/${counter}/offline_conversions/upload?client_id_type=${type}`,
     { method: "POST", headers: { Authorization: `OAuth ${token}` }, body: form },
   );
   return response.ok;
@@ -391,6 +417,28 @@ function sesPayloadOf(secret: string, payload: string): { clientId: string; ycli
   return { clientId, yclid };
 }
 
+function portfolioPayload(secret: string, goal: string, clientId: string, yclid: string): string {
+  const sig = createHmac("sha256", secret).update(`${goal}\n${clientId}\n${yclid}`).digest("hex").slice(0, 16);
+  return `p.${sig}.${goal}.${clientId}.${yclid}`;
+}
+
+function portfolioPayloadOf(
+  secret: string,
+  payload: string,
+): { goal: string; clientId: string; yclid: string } | null {
+  const parts = payload.split(".");
+  if (parts.length !== 5 || parts[0] !== "p") return null;
+  const goal = parts[2] ?? "";
+  const clientId = metrikaDigits(parts[3]);
+  const yclid = metrikaDigits(parts[4]);
+  if (!METRIKA_GOAL_RE.test(goal)) return null;
+  if (!clientId && !yclid) return null;
+  if (parts[3] && !clientId) return null;
+  if (parts[4] && !yclid) return null;
+  if (portfolioPayload(secret, goal, clientId, yclid) !== payload) return null;
+  return { goal, clientId, yclid };
+}
+
 function callbackOf(
   update: unknown,
 ): { callbackId: string; payload: string; userId: number; bot: boolean; text: string } | null {
@@ -418,7 +466,12 @@ function markOf(raw: unknown): MetrikaMark | null {
   const data = raw as Record<string, unknown>;
   const goal = String(data.goal ?? "").trim();
   if (!METRIKA_GOAL_RE.test(goal)) return null;
-  return { goal, pageUrl: String(data.pageUrl ?? "").trim().slice(0, 500) };
+  return {
+    goal,
+    pageUrl: String(data.pageUrl ?? "").trim().slice(0, 500),
+    clientId: metrikaDigits(data.clientId),
+    yclid: metrikaDigits(data.yclid),
+  };
 }
 
 function goalSign(secret: string, goal: string, page: string): string {
@@ -502,17 +555,25 @@ export function createLeads(deps: LeadDeps = {}) {
   const metrikaGoal = METRIKA_GOAL_RE.test((deps.metrikaGoal ?? process.env.SES_METRIKA_GOAL ?? "ses_bot_lead").trim())
     ? (deps.metrikaGoal ?? process.env.SES_METRIKA_GOAL ?? "ses_bot_lead").trim()
     : "ses_bot_lead";
+  const portfolioMetrikaToken = (deps.portfolioMetrikaToken ?? process.env.PORTFOLIO_METRIKA_TOKEN ?? "").trim();
   const uploadMetrika =
     deps.uploadMetrika ??
     ((visitor: { clientId: string; yclid: string }) =>
       metrikaToken ? uploadSesGoal(visitor.clientId, visitor.yclid, metrikaToken, metrikaGoal) : Promise.resolve(false));
+  const uploadPortfolioMetrika =
+    deps.uploadPortfolioMetrika ??
+    ((visitor: { clientId: string; yclid: string; goal: string }) =>
+      portfolioMetrikaToken
+        ? uploadOfflineGoal(METRIKA_COUNTER, visitor.clientId, visitor.yclid, portfolioMetrikaToken, visitor.goal, "portfolio.csv")
+        : Promise.resolve(false));
   const replyCallback = deps.answerCallback ?? answerCallback;
   const sentMarks = new Set<string>();
   const sendSes =
     deps.ses?.send ??
     ((userId: number, text: string, callback?: string) => sendLead(sesToken, userId, text, undefined, callback));
   const sendPortfolio =
-    deps.portfolio?.send ?? ((userId: number, text: string, link?: string) => sendLead(portfolioToken, userId, text, link));
+    deps.portfolio?.send ??
+    ((userId: number, text: string, callback?: string) => sendLead(portfolioToken, userId, text, undefined, callback));
 
   return async function handleLeads(
     req: IncomingMessage,
@@ -550,16 +611,16 @@ export function createLeads(deps: LeadDeps = {}) {
         return true;
       }
       const update = await readJson(req);
-      const pressed = sesHook ? callbackOf(update) : null;
+      const pressed = callbackOf(update);
       if (pressed && !pressed.bot && token) {
-        const admins = sesAdmins;
+        const admins = sesHook ? sesAdmins : portfolioAdmins;
         let note = "Кнопка недействительна";
         let sent = false;
         if (!admins.includes(pressed.userId)) note = "Нет доступа";
-        else {
+        else if (sesHook) {
           const mark = sesSecret ? sesPayloadOf(sesSecret, pressed.payload) : null;
           if (mark) {
-            const key = `${mark.clientId}:${mark.yclid}`;
+            const key = `ses:${mark.clientId}:${mark.yclid}`;
             if (sentMarks.has(key)) {
               note = "Уже отправлено в Метрику";
               sent = true;
@@ -567,6 +628,27 @@ export function createLeads(deps: LeadDeps = {}) {
             else {
               try {
                 const ok = await uploadMetrika(mark);
+                if (ok) {
+                  sentMarks.add(key);
+                  note = "Отправлено в Метрику";
+                  sent = true;
+                } else note = "Метрика не приняла цель";
+              } catch {
+                note = "Метрика недоступна";
+              }
+            }
+          }
+        } else {
+          const mark = portfolioSecret ? portfolioPayloadOf(portfolioSecret, pressed.payload) : null;
+          if (mark) {
+            const key = `portfolio:${mark.goal}:${mark.clientId}:${mark.yclid}`;
+            if (sentMarks.has(key)) {
+              note = "Уже отправлено в Метрику";
+              sent = true;
+            } else if (!portfolioMetrikaToken && !deps.uploadPortfolioMetrika) note = "Метрика не настроена";
+            else {
+              try {
+                const ok = await uploadPortfolioMetrika(mark);
                 if (ok) {
                   sentMarks.add(key);
                   note = "Отправлено в Метрику";
@@ -673,8 +755,11 @@ export function createLeads(deps: LeadDeps = {}) {
       return true;
     }
     const mark = markOf(raw.metrika);
-    const link = mark && portfolioSecret ? goalLink(portfolioSecret, mark) : undefined;
-    await fanout(res, headers, admins, send, portfolioText(name, phone, source, message), link);
+    const callback =
+      mark && portfolioSecret && (mark.clientId || mark.yclid)
+        ? portfolioPayload(portfolioSecret, mark.goal, mark.clientId, mark.yclid)
+        : undefined;
+    await fanout(res, headers, admins, send, portfolioText(name, phone, source, message), undefined, callback);
     return true;
   };
 }
