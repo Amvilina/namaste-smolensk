@@ -98,6 +98,91 @@ test("портфолио: слишком быстро и затем нормал
   }
 });
 
+test("кнопка ГОС СЭС шлёт офлайн-цель на счётчик сайта", async () => {
+  const sent: { text: string; callback?: string }[] = [];
+  const uploaded: { clientId: string; yclid: string }[] = [];
+  const notes: { notification: string; clearButtons?: boolean; text?: string }[] = [];
+  const { server, base } = await listen({
+    metrikaToken: "oauth",
+    uploadMetrika: async (visitor) => {
+      uploaded.push(visitor);
+      return uploaded.length > 1;
+    },
+    answerCallback: async (_token, _callbackId, notification, message) => {
+      notes.push({ notification, clearButtons: message?.clearButtons, text: message?.text });
+      return true;
+    },
+    ses: {
+      token: "token",
+      webhookSecret: "hook",
+      admins: [11],
+      send: async (_userId, text, callback) => {
+        sent.push({ text, callback });
+        return true;
+      },
+    },
+  });
+  try {
+    const response = await fetch(`${base}/api/lead/ses`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "https://xn----etb7amba7f.xn--p1ai" },
+      body: JSON.stringify({
+        phone: "+7 (900) 000-00-01",
+        clientId: "1234567890",
+        yclid: "9876543210",
+      }),
+    });
+    assert.equal(response.status, 200);
+    const callback = sent[0]?.callback ?? "";
+    assert.match(callback, /^m\.[0-9a-f]{16}\.1234567890\.9876543210$/);
+
+    const failed = await fetch(`${base}/api/lead/ses/webhook`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-max-bot-api-secret": "hook" },
+      body: JSON.stringify({
+        update_type: "message_callback",
+        callback: { callback_id: "cb0", payload: callback, user: { user_id: 11 } },
+        message: { body: { text: "Заявка с сайта ГОС СЭС" } },
+      }),
+    });
+    assert.equal(failed.status, 200);
+    assert.equal(notes[0]?.notification, "Ошибка: Метрика не приняла цель");
+    assert.equal(notes[0]?.clearButtons, false);
+    assert.match(notes[0]?.text ?? "", /Ошибка: Метрика не приняла цель/);
+
+    const click = await fetch(`${base}/api/lead/ses/webhook`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-max-bot-api-secret": "hook" },
+      body: JSON.stringify({
+        update_type: "message_callback",
+        callback: { callback_id: "cb1", payload: callback, user: { user_id: 11 } },
+        message: { body: { text: notes[0]?.text ?? "" } },
+      }),
+    });
+    assert.equal(click.status, 200);
+    assert.equal(uploaded.length, 2);
+    assert.equal(notes[1]?.notification, "Отправлено в Метрику");
+    assert.equal(notes[1]?.clearButtons, true);
+    assert.equal(notes[1]?.text, "Заявка с сайта ГОС СЭС");
+
+    const again = await fetch(`${base}/api/lead/ses/webhook`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-max-bot-api-secret": "hook" },
+      body: JSON.stringify({
+        update_type: "message_callback",
+        callback: { callback_id: "cb2", payload: callback, user: { user_id: 11 } },
+        message: { body: { text: "Заявка с сайта ГОС СЭС" } },
+      }),
+    });
+    assert.equal(again.status, 200);
+    assert.equal(uploaded.length, 2);
+    assert.equal(notes[2]?.notification, "Уже отправлено в Метрику");
+    assert.equal(notes[2]?.clearButtons, true);
+  } finally {
+    server.close();
+  }
+});
+
 test("кнопка открывает счётчик с сайта и шлёт цель", async () => {
   const sent: { text: string; link?: string }[] = [];
   const now = 2_000_000;

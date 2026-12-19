@@ -6,9 +6,11 @@ const WINDOW_MS = 60_000;
 const MAX_LEADS = 5;
 const MIN_DWELL_MS = 10_000;
 const METRIKA_COUNTER = 112716152;
+const SES_METRIKA_COUNTER = 114209573;
 const METRIKA_GOAL_RE = /^[a-z0-9_-]{1,40}$/i;
 const GOAL_PATH = "/api/lead/portfolio/goal";
 const PUBLIC_ORIGIN = "https://namaste-smolensk.ru";
+const METRIKA_API = "https://api-metrika.yandex.net";
 
 const SES_ORIGINS = [
   "https://гос-сэс.рф",
@@ -47,6 +49,15 @@ export type LeadDeps = {
   now?: () => number;
   ses?: LeadBotDeps;
   portfolio?: LeadBotDeps;
+  metrikaToken?: string;
+  metrikaGoal?: string;
+  uploadMetrika?: (visitor: { clientId: string; yclid: string }) => Promise<boolean>;
+  answerCallback?: (
+    token: string,
+    callbackId: string,
+    notification: string,
+    message?: { text: string; clearButtons: boolean },
+  ) => Promise<boolean>;
 };
 
 type SesLead = {
@@ -56,6 +67,8 @@ type SesLead = {
   plan: string;
   page: string;
   note: string;
+  clientId: string;
+  yclid: string;
 };
 
 function ids(raw: string | undefined, override?: number[]): number[] {
@@ -138,7 +151,14 @@ function parseSes(data: unknown): SesLead | null {
     plan: String(raw.plan ?? "").trim().slice(0, 80),
     page: String(raw.page ?? "").trim().slice(0, 300),
     note: String(raw.note ?? "").replace(/\r/g, "").trim().slice(0, 700),
+    clientId: metrikaDigits(raw.clientId),
+    yclid: metrikaDigits(raw.yclid),
   };
+}
+
+function metrikaDigits(value: unknown): string {
+  const raw = String(value ?? "").trim();
+  return /^\d{5,32}$/.test(raw) ? raw : "";
 }
 
 function sesText(lead: SesLead): string {
@@ -228,7 +248,7 @@ function portfolioText(name: string, phone: string, source: string, message: str
   return lines.join("\n").slice(0, 4000);
 }
 
-async function sendLead(token: string, userId: number, text: string, link?: string): Promise<boolean> {
+async function sendLead(token: string, userId: number, text: string, link?: string, callback?: string): Promise<boolean> {
   const endpoint = new URL("/messages", MAX_API);
   endpoint.searchParams.set("user_id", String(userId));
   const body: { text: string; attachments?: unknown[] } = { text };
@@ -237,6 +257,13 @@ async function sendLead(token: string, userId: number, text: string, link?: stri
       {
         type: "inline_keyboard",
         payload: { buttons: [[{ type: "link", text: "Отправить в Метрику", url: link }]] },
+      },
+    ];
+  } else if (callback) {
+    body.attachments = [
+      {
+        type: "inline_keyboard",
+        payload: { buttons: [[{ type: "callback", text: "Отправить в Метрику", payload: callback }]] },
       },
     ];
   }
@@ -250,19 +277,140 @@ async function sendLead(token: string, userId: number, text: string, link?: stri
 
 export function subscribeLeads(): void {
   const bots = [
-    [process.env.SES_MAX_BOT_TOKEN, process.env.SES_MAX_WEBHOOK_SECRET, process.env.SES_MAX_WEBHOOK_URL],
-    [process.env.PORTFOLIO_MAX_BOT_TOKEN, process.env.PORTFOLIO_MAX_WEBHOOK_SECRET, process.env.PORTFOLIO_MAX_WEBHOOK_URL],
-  ];
-  for (const [token, secret, hook] of bots) {
+    [process.env.SES_MAX_BOT_TOKEN, process.env.SES_MAX_WEBHOOK_SECRET, process.env.SES_MAX_WEBHOOK_URL, true],
+    [process.env.PORTFOLIO_MAX_BOT_TOKEN, process.env.PORTFOLIO_MAX_WEBHOOK_SECRET, process.env.PORTFOLIO_MAX_WEBHOOK_URL, false],
+  ] as const;
+  for (const [token, secret, hook, ses] of bots) {
     if (!token || !secret || !hook) continue;
     void fetch(new URL("/subscriptions", MAX_API), {
       method: "POST",
       headers: { Authorization: token, "Content-Type": "application/json" },
-      body: JSON.stringify({ url: hook, update_types: ["message_created"], secret }),
+      body: JSON.stringify({
+        url: hook,
+        update_types: ses ? ["message_created", "message_callback"] : ["message_created"],
+        secret,
+      }),
     }).catch((error: unknown) => {
       console.error("lead subscribe", error);
     });
   }
+  void ensureSesGoal().catch((error: unknown) => {
+    console.error("ses metrika goal", error);
+  });
+}
+
+function sesGoalName(): string {
+  const goal = (process.env.SES_METRIKA_GOAL ?? "ses_bot_lead").trim();
+  return METRIKA_GOAL_RE.test(goal) ? goal : "ses_bot_lead";
+}
+
+async function ensureSesGoal(): Promise<void> {
+  const token = (process.env.SES_METRIKA_TOKEN ?? "").trim();
+  if (!token) return;
+  const goal = sesGoalName();
+  const headers = { Authorization: `OAuth ${token}`, "Content-Type": "application/json" };
+  const listed = await fetch(`${METRIKA_API}/management/v1/counter/${SES_METRIKA_COUNTER}/goals`, { headers });
+  if (listed.ok) {
+    const data = (await listed.json()) as { goals?: { conditions?: { url?: string }[] }[] };
+    const exists = (data.goals ?? []).some((item) => (item.conditions ?? []).some((condition) => condition.url === goal));
+    if (exists) return;
+  }
+  const created = await fetch(`${METRIKA_API}/management/v1/counter/${SES_METRIKA_COUNTER}/goals`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      goal: {
+        name: goal,
+        type: "action",
+        conditions: [{ type: "exact", url: goal }],
+      },
+    }),
+  });
+  if (!created.ok) {
+    const body = await created.text();
+    throw new Error(`goal ${created.status} ${body.slice(0, 200)}`);
+  }
+}
+
+async function uploadSesGoal(clientId: string, yclid: string, token: string, goal: string): Promise<boolean> {
+  const yclidFirst = Boolean(yclid);
+  const idCol = yclidFirst ? "Yclid" : "ClientId";
+  const idValue = yclidFirst ? yclid : clientId;
+  const type = yclidFirst ? "YCLID" : "CLIENT_ID";
+  const dateTime = Math.floor(Date.now() / 1000) - 2;
+  const csv = `${idCol},Target,DateTime\n${idValue},${goal},${dateTime}\n`;
+  const form = new FormData();
+  form.append("file", new Blob([csv], { type: "text/csv" }), "ses.csv");
+  const response = await fetch(
+    `${METRIKA_API}/management/v1/counter/${SES_METRIKA_COUNTER}/offline_conversions/upload?client_id_type=${type}`,
+    { method: "POST", headers: { Authorization: `OAuth ${token}` }, body: form },
+  );
+  return response.ok;
+}
+
+async function answerCallback(
+  token: string,
+  callbackId: string,
+  notification: string,
+  message?: { text: string; clearButtons: boolean },
+): Promise<boolean> {
+  const endpoint = new URL("/answers", MAX_API);
+  endpoint.searchParams.set("callback_id", callbackId);
+  const body: { notification: string; message?: { text: string; attachments?: unknown[] } } = { notification };
+  if (message) {
+    body.message = { text: message.text };
+    if (message.clearButtons) body.message.attachments = [];
+  }
+  const response = await fetch(endpoint, {
+    method: "POST",
+    headers: { Authorization: token, "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return response.ok;
+}
+
+function withLeadError(text: string, error: string): string {
+  const base = text.replace(/\n\nОшибка: [^\n]*$/, "");
+  return `${base}\n\nОшибка: ${error}`.slice(0, 4000);
+}
+
+function sesPayload(secret: string, clientId: string, yclid: string): string {
+  const sig = createHmac("sha256", secret).update(`${clientId}\n${yclid}`).digest("hex").slice(0, 16);
+  return `m.${sig}.${clientId}.${yclid}`;
+}
+
+function sesPayloadOf(secret: string, payload: string): { clientId: string; yclid: string } | null {
+  const parts = payload.split(".");
+  if (parts.length !== 4 || parts[0] !== "m") return null;
+  const clientId = metrikaDigits(parts[2]);
+  const yclid = metrikaDigits(parts[3]);
+  if (!clientId && !yclid) return null;
+  if (parts[2] && !clientId) return null;
+  if (parts[3] && !yclid) return null;
+  if (sesPayload(secret, clientId, yclid) !== payload) return null;
+  return { clientId, yclid };
+}
+
+function callbackOf(
+  update: unknown,
+): { callbackId: string; payload: string; userId: number; bot: boolean; text: string } | null {
+  if (!update || typeof update !== "object") return null;
+  const root = update as Record<string, unknown>;
+  if (root.update_type !== "message_callback") return null;
+  const callback = root.callback;
+  if (!callback || typeof callback !== "object") return null;
+  const row = callback as Record<string, unknown>;
+  const user = row.user;
+  if (!user || typeof user !== "object") return null;
+  const callbackId = String(row.callback_id ?? "").trim();
+  const payload = String(row.payload ?? "");
+  const userId = Number((user as Record<string, unknown>).user_id);
+  const bot = (user as Record<string, unknown>).is_bot === true;
+  if (!callbackId || !userId) return null;
+  const message = root.message;
+  const body = message && typeof message === "object" ? (message as Record<string, unknown>).body : null;
+  const text = body && typeof body === "object" ? String((body as Record<string, unknown>).text ?? "") : "";
+  return { callbackId, payload, userId, bot, text };
 }
 
 function markOf(raw: unknown): MetrikaMark | null {
@@ -304,10 +452,11 @@ async function fanout(
   send: (userId: number, text: string, link?: string) => Promise<boolean>,
   text: string,
   link?: string,
+  callback?: string,
 ): Promise<void> {
   for (const userId of admins) {
     try {
-      if (!(await send(userId, text, link))) {
+      if (!(await send(userId, text, callback ?? link))) {
         reply(res, 502, { ok: false, error: "Max failed", code: "max_failed" }, corsHeaders);
         return;
       }
@@ -349,7 +498,19 @@ export function createLeads(deps: LeadDeps = {}) {
   const portfolioSecret = deps.portfolio?.webhookSecret ?? process.env.PORTFOLIO_MAX_WEBHOOK_SECRET ?? "";
   const sesAdmins = ids(process.env.SES_MAX_ADMINS, deps.ses?.admins);
   const portfolioAdmins = ids(process.env.PORTFOLIO_MAX_ADMINS, deps.portfolio?.admins);
-  const sendSes = deps.ses?.send ?? ((userId: number, text: string) => sendLead(sesToken, userId, text));
+  const metrikaToken = (deps.metrikaToken ?? process.env.SES_METRIKA_TOKEN ?? "").trim();
+  const metrikaGoal = METRIKA_GOAL_RE.test((deps.metrikaGoal ?? process.env.SES_METRIKA_GOAL ?? "ses_bot_lead").trim())
+    ? (deps.metrikaGoal ?? process.env.SES_METRIKA_GOAL ?? "ses_bot_lead").trim()
+    : "ses_bot_lead";
+  const uploadMetrika =
+    deps.uploadMetrika ??
+    ((visitor: { clientId: string; yclid: string }) =>
+      metrikaToken ? uploadSesGoal(visitor.clientId, visitor.yclid, metrikaToken, metrikaGoal) : Promise.resolve(false));
+  const replyCallback = deps.answerCallback ?? answerCallback;
+  const sentMarks = new Set<string>();
+  const sendSes =
+    deps.ses?.send ??
+    ((userId: number, text: string, callback?: string) => sendLead(sesToken, userId, text, undefined, callback));
   const sendPortfolio =
     deps.portfolio?.send ?? ((userId: number, text: string, link?: string) => sendLead(portfolioToken, userId, text, link));
 
@@ -389,6 +550,46 @@ export function createLeads(deps: LeadDeps = {}) {
         return true;
       }
       const update = await readJson(req);
+      const pressed = sesHook ? callbackOf(update) : null;
+      if (pressed && !pressed.bot && token) {
+        const admins = sesAdmins;
+        let note = "Кнопка недействительна";
+        let sent = false;
+        if (!admins.includes(pressed.userId)) note = "Нет доступа";
+        else {
+          const mark = sesSecret ? sesPayloadOf(sesSecret, pressed.payload) : null;
+          if (mark) {
+            const key = `${mark.clientId}:${mark.yclid}`;
+            if (sentMarks.has(key)) {
+              note = "Уже отправлено в Метрику";
+              sent = true;
+            } else if (!metrikaToken && !deps.uploadMetrika) note = "Метрика не настроена";
+            else {
+              try {
+                const ok = await uploadMetrika(mark);
+                if (ok) {
+                  sentMarks.add(key);
+                  note = "Отправлено в Метрику";
+                  sent = true;
+                } else note = "Метрика не приняла цель";
+              } catch {
+                note = "Метрика недоступна";
+              }
+            }
+          }
+        }
+        const message = pressed.text
+          ? { text: sent ? pressed.text.replace(/\n\nОшибка: [^\n]*$/, "") : withLeadError(pressed.text, note), clearButtons: sent }
+          : undefined;
+        try {
+          await replyCallback(token, pressed.callbackId, sent ? note : `Ошибка: ${note}`, message);
+        } catch {
+          plain(res, 502, "failed");
+          return true;
+        }
+        plain(res, 200, "ok");
+        return true;
+      }
       const message = commandOf(update);
       if (message && !message.bot && message.command === "/myid" && token) {
         try {
@@ -439,7 +640,9 @@ export function createLeads(deps: LeadDeps = {}) {
         reply(res, 429, { ok: false, error: "Too many requests", code: "rate_limited" }, headers);
         return true;
       }
-      await fanout(res, headers, admins, send, sesText(lead));
+      const callback =
+        sesSecret && (lead.clientId || lead.yclid) ? sesPayload(sesSecret, lead.clientId, lead.yclid) : undefined;
+      await fanout(res, headers, admins, send, sesText(lead), undefined, callback);
       return true;
     }
 
