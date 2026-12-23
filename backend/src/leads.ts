@@ -59,9 +59,11 @@ export type LeadDeps = {
   metrikaToken?: string;
   metrikaGoal?: string;
   metrikaCallGoal?: string;
+  metrikaPhoneClickGoal?: string;
   portfolioMetrikaToken?: string;
   uploadMetrika?: (visitor: { clientId: string; yclid: string }) => Promise<boolean>;
   uploadCallMetrika?: (visitor: { clientId: string; yclid: string }) => Promise<boolean>;
+  uploadPhoneClickMetrika?: (visitor: { clientId: string; yclid: string }) => Promise<boolean>;
   uploadPortfolioMetrika?: (visitor: { clientId: string; yclid: string; goal: string }) => Promise<boolean>;
   answerCallback?: (
     token: string,
@@ -194,7 +196,8 @@ function metrikaDigits(value: unknown): string {
 function sesPhoneClickText(click: SesPhoneClick): string {
   const lines = [
     "Клик по телефону на сайте ГОС СЭС",
-    "Клиент нажал позвонить — перезвоните, если ещё не связались.",
+    "Дешёвая цель в Метрике отправлена автоматически.",
+    "Кнопка ниже — подтвердить качественный звонок (дорогая цель).",
   ];
   if (click.page) lines.push(`Страница: ${readablePage(click.page)}`);
   if (click.yclid) lines.push(`yclid: ${click.yclid}`);
@@ -348,6 +351,9 @@ export function subscribeLeads(): void {
   void ensureSesCallGoal().catch((error: unknown) => {
     console.error("ses metrika call goal", error);
   });
+  void ensureSesPhoneClickGoal().catch((error: unknown) => {
+    console.error("ses metrika phone click goal", error);
+  });
   void ensurePortfolioGoals().catch((error: unknown) => {
     console.error("portfolio metrika goal", error);
   });
@@ -363,6 +369,11 @@ function sesCallGoalName(): string {
   return METRIKA_GOAL_RE.test(goal) ? goal : "ses_bot_call";
 }
 
+function sesPhoneClickGoalName(): string {
+  const goal = (process.env.SES_METRIKA_PHONE_CLICK_GOAL ?? "spasibo_kol").trim();
+  return METRIKA_GOAL_RE.test(goal) ? goal : "spasibo_kol";
+}
+
 async function ensureSesGoal(): Promise<void> {
   const token = (process.env.SES_METRIKA_TOKEN ?? "").trim();
   if (!token) return;
@@ -373,6 +384,12 @@ async function ensureSesCallGoal(): Promise<void> {
   const token = (process.env.SES_METRIKA_TOKEN ?? "").trim();
   if (!token) return;
   await ensureGoal(SES_METRIKA_COUNTER, token, sesCallGoalName());
+}
+
+async function ensureSesPhoneClickGoal(): Promise<void> {
+  const token = (process.env.SES_METRIKA_TOKEN ?? "").trim();
+  if (!token) return;
+  await ensureGoal(SES_METRIKA_COUNTER, token, sesPhoneClickGoalName());
 }
 
 async function ensurePortfolioGoals(): Promise<void> {
@@ -412,6 +429,15 @@ async function uploadSesGoal(clientId: string, yclid: string, token: string, goa
 
 async function uploadSesCallGoal(clientId: string, yclid: string, token: string, goal: string): Promise<boolean> {
   return uploadOfflineGoal(SES_METRIKA_COUNTER, clientId, yclid, token, goal, "ses-call.csv");
+}
+
+async function uploadSesPhoneClickGoal(
+  clientId: string,
+  yclid: string,
+  token: string,
+  goal: string,
+): Promise<boolean> {
+  return uploadOfflineGoal(SES_METRIKA_COUNTER, clientId, yclid, token, goal, "ses-phone-click.csv");
 }
 
 async function uploadOfflineGoal(
@@ -642,6 +668,11 @@ export function createLeads(deps: LeadDeps = {}) {
   )
     ? (deps.metrikaCallGoal ?? process.env.SES_METRIKA_CALL_GOAL ?? "ses_bot_call").trim()
     : "ses_bot_call";
+  const metrikaPhoneClickGoal = METRIKA_GOAL_RE.test(
+    (deps.metrikaPhoneClickGoal ?? process.env.SES_METRIKA_PHONE_CLICK_GOAL ?? "spasibo_kol").trim(),
+  )
+    ? (deps.metrikaPhoneClickGoal ?? process.env.SES_METRIKA_PHONE_CLICK_GOAL ?? "spasibo_kol").trim()
+    : "spasibo_kol";
   const portfolioMetrikaToken = (deps.portfolioMetrikaToken ?? process.env.PORTFOLIO_METRIKA_TOKEN ?? "").trim();
   const uploadMetrika =
     deps.uploadMetrika ??
@@ -652,6 +683,12 @@ export function createLeads(deps: LeadDeps = {}) {
     ((visitor: { clientId: string; yclid: string }) =>
       metrikaToken
         ? uploadSesCallGoal(visitor.clientId, visitor.yclid, metrikaToken, metrikaCallGoal)
+        : Promise.resolve(false));
+  const uploadPhoneClickMetrika =
+    deps.uploadPhoneClickMetrika ??
+    ((visitor: { clientId: string; yclid: string }) =>
+      metrikaToken
+        ? uploadSesPhoneClickGoal(visitor.clientId, visitor.yclid, metrikaToken, metrikaPhoneClickGoal)
         : Promise.resolve(false));
   const uploadPortfolioMetrika =
     deps.uploadPortfolioMetrika ??
@@ -852,6 +889,15 @@ export function createLeads(deps: LeadDeps = {}) {
       if (!allow(sesPhoneHits, ip, now())) {
         reply(res, 429, { ok: false, error: "Too many requests", code: "rate_limited" }, headers);
         return true;
+      }
+      const phoneClickKey = `ses-phone-click:${click.clientId}:${click.yclid}`;
+      if ((click.clientId || click.yclid) && !sentMarks.has(phoneClickKey)) {
+        try {
+          const ok = await uploadPhoneClickMetrika({ clientId: click.clientId, yclid: click.yclid });
+          if (ok) sentMarks.add(phoneClickKey);
+        } catch {
+          /* MAX notification still useful */
+        }
       }
       const callback =
         sesSecret && (click.clientId || click.yclid)

@@ -291,14 +291,19 @@ test("/myid портфолио отвечает только со своим с�
   }
 });
 
-test("клик по телефону: уведомление в MAX и цель звонка", async () => {
+test("клик по телефону: дешёвая цель сразу, в MAX кнопка на дорогую", async () => {
   const sent: { text: string; callback?: string; label?: string }[] = [];
-  const uploaded: { clientId: string; yclid: string }[] = [];
+  const uploadedClick: { clientId: string; yclid: string }[] = [];
+  const uploadedCall: { clientId: string; yclid: string }[] = [];
   const { server, base } = await listen({
     metrikaToken: "oauth",
     metrikaCallGoal: "ses_bot_call",
+    uploadPhoneClickMetrika: async (visitor) => {
+      uploadedClick.push(visitor);
+      return true;
+    },
     uploadCallMetrika: async (visitor) => {
-      uploaded.push(visitor);
+      uploadedCall.push(visitor);
       return true;
     },
     answerCallback: async () => true,
@@ -323,7 +328,9 @@ test("клик по телефону: уведомление в MAX и цель 
       }),
     });
     assert.equal(response.status, 200);
+    assert.deepEqual(uploadedClick[0], { clientId: "1234567890", yclid: "9876543210" });
     assert.match(sent[0]?.text ?? "", /Клик по телефону/);
+    assert.match(sent[0]?.text ?? "", /автоматически/);
     assert.equal(sent[0]?.label, "Отправить цель звонка");
     const callback = sent[0]?.callback ?? "";
     assert.match(callback, /^c\.[0-9a-f]{16}\.1234567890\.9876543210$/);
@@ -338,7 +345,7 @@ test("клик по телефону: уведомление в MAX и цель 
       }),
     });
     assert.equal(click.status, 200);
-    assert.deepEqual(uploaded[0], { clientId: "1234567890", yclid: "9876543210" });
+    assert.deepEqual(uploadedCall[0], { clientId: "1234567890", yclid: "9876543210" });
   } finally {
     server.close();
   }
