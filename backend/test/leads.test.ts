@@ -116,7 +116,7 @@ test("кнопка ГОС СЭС шлёт офлайн-цель на счётч�
       token: "token",
       webhookSecret: "hook",
       admins: [11],
-      send: async (_userId, text, callback) => {
+      send: async (_userId, text, _link, callback) => {
         sent.push({ text, callback });
         return true;
       },
@@ -203,7 +203,7 @@ test("кнопка портфолио шлёт офлайн-цель на счё
       token: "token",
       webhookSecret: "hook",
       admins: [7],
-      send: async (_userId, text, callback) => {
+      send: async (_userId, text, _link, callback) => {
         sent.push({ text, callback });
         return true;
       },
@@ -286,6 +286,59 @@ test("/myid портфолио отвечает только со своим с�
     });
     assert.equal(response.status, 200);
     assert.deepEqual(sent, [{ userId: 42, text: "42" }]);
+  } finally {
+    server.close();
+  }
+});
+
+test("клик по телефону: уведомление в MAX и цель звонка", async () => {
+  const sent: { text: string; callback?: string; label?: string }[] = [];
+  const uploaded: { clientId: string; yclid: string }[] = [];
+  const { server, base } = await listen({
+    metrikaToken: "oauth",
+    metrikaCallGoal: "ses_bot_call",
+    uploadCallMetrika: async (visitor) => {
+      uploaded.push(visitor);
+      return true;
+    },
+    answerCallback: async () => true,
+    ses: {
+      token: "token",
+      webhookSecret: "hook",
+      admins: [11],
+      send: async (_userId, text, _link, callback, callbackText) => {
+        sent.push({ text, callback, label: callbackText });
+        return true;
+      },
+    },
+  });
+  try {
+    const response = await fetch(`${base}/api/lead/ses/phone`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "https://xn----etb7amba7f.xn--p1ai" },
+      body: JSON.stringify({
+        page: "https://xn----etb7amba7f.xn--p1ai/klopy.html",
+        clientId: "1234567890",
+        yclid: "9876543210",
+      }),
+    });
+    assert.equal(response.status, 200);
+    assert.match(sent[0]?.text ?? "", /Клик по телефону/);
+    assert.equal(sent[0]?.label, "Отправить цель звонка");
+    const callback = sent[0]?.callback ?? "";
+    assert.match(callback, /^c\.[0-9a-f]{16}\.1234567890\.9876543210$/);
+
+    const click = await fetch(`${base}/api/lead/ses/webhook`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-max-bot-api-secret": "hook" },
+      body: JSON.stringify({
+        update_type: "message_callback",
+        callback: { callback_id: "cb-call", payload: callback, user: { user_id: 11 } },
+        message: { body: { text: sent[0]?.text ?? "" } },
+      }),
+    });
+    assert.equal(click.status, 200);
+    assert.deepEqual(uploaded[0], { clientId: "1234567890", yclid: "9876543210" });
   } finally {
     server.close();
   }

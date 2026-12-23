@@ -43,7 +43,13 @@ export type LeadBotDeps = {
   token?: string;
   webhookSecret?: string;
   admins?: number[];
-  send?: (userId: number, text: string, link?: string) => Promise<boolean>;
+  send?: (
+    userId: number,
+    text: string,
+    link?: string,
+    callback?: string,
+    callbackText?: string,
+  ) => Promise<boolean>;
 };
 
 export type LeadDeps = {
@@ -52,8 +58,10 @@ export type LeadDeps = {
   portfolio?: LeadBotDeps;
   metrikaToken?: string;
   metrikaGoal?: string;
+  metrikaCallGoal?: string;
   portfolioMetrikaToken?: string;
   uploadMetrika?: (visitor: { clientId: string; yclid: string }) => Promise<boolean>;
+  uploadCallMetrika?: (visitor: { clientId: string; yclid: string }) => Promise<boolean>;
   uploadPortfolioMetrika?: (visitor: { clientId: string; yclid: string; goal: string }) => Promise<boolean>;
   answerCallback?: (
     token: string,
@@ -70,6 +78,12 @@ type SesLead = {
   plan: string;
   page: string;
   note: string;
+  clientId: string;
+  yclid: string;
+};
+
+type SesPhoneClick = {
+  page: string;
   clientId: string;
   yclid: string;
 };
@@ -137,6 +151,19 @@ async function readJson(req: IncomingMessage): Promise<unknown> {
   }
 }
 
+function parseSesPhoneClick(data: unknown): SesPhoneClick | null {
+  if (!data || typeof data !== "object") return null;
+  const raw = data as Record<string, unknown>;
+  const clientId = metrikaDigits(raw.clientId);
+  const yclid = metrikaDigits(raw.yclid);
+  if (!clientId && !yclid) return null;
+  return {
+    page: String(raw.page ?? "").trim().slice(0, 300),
+    clientId,
+    yclid,
+  };
+}
+
 function parseSes(data: unknown): SesLead | null {
   if (!data || typeof data !== "object") return null;
   const raw = data as Record<string, unknown>;
@@ -162,6 +189,17 @@ function parseSes(data: unknown): SesLead | null {
 function metrikaDigits(value: unknown): string {
   const raw = String(value ?? "").trim();
   return /^\d{5,32}$/.test(raw) ? raw : "";
+}
+
+function sesPhoneClickText(click: SesPhoneClick): string {
+  const lines = [
+    "Клик по телефону на сайте ГОС СЭС",
+    "Клиент нажал позвонить — перезвоните, если ещё не связались.",
+  ];
+  if (click.page) lines.push(`Страница: ${readablePage(click.page)}`);
+  if (click.yclid) lines.push(`yclid: ${click.yclid}`);
+  if (click.clientId) lines.push(`clientId: ${click.clientId}`);
+  return lines.join("\n").slice(0, 4000);
 }
 
 function sesText(lead: SesLead): string {
@@ -251,7 +289,14 @@ function portfolioText(name: string, phone: string, source: string, message: str
   return lines.join("\n").slice(0, 4000);
 }
 
-async function sendLead(token: string, userId: number, text: string, link?: string, callback?: string): Promise<boolean> {
+async function sendLead(
+  token: string,
+  userId: number,
+  text: string,
+  link?: string,
+  callback?: string,
+  callbackText = "Отправить в Метрику",
+): Promise<boolean> {
   const endpoint = new URL("/messages", MAX_API);
   endpoint.searchParams.set("user_id", String(userId));
   const body: { text: string; attachments?: unknown[] } = { text };
@@ -259,14 +304,14 @@ async function sendLead(token: string, userId: number, text: string, link?: stri
     body.attachments = [
       {
         type: "inline_keyboard",
-        payload: { buttons: [[{ type: "link", text: "Отправить в Метрику", url: link }]] },
+        payload: { buttons: [[{ type: "link", text: callbackText, url: link }]] },
       },
     ];
   } else if (callback) {
     body.attachments = [
       {
         type: "inline_keyboard",
-        payload: { buttons: [[{ type: "callback", text: "Отправить в Метрику", payload: callback }]] },
+        payload: { buttons: [[{ type: "callback", text: callbackText, payload: callback }]] },
       },
     ];
   }
@@ -300,6 +345,9 @@ export function subscribeLeads(): void {
   void ensureSesGoal().catch((error: unknown) => {
     console.error("ses metrika goal", error);
   });
+  void ensureSesCallGoal().catch((error: unknown) => {
+    console.error("ses metrika call goal", error);
+  });
   void ensurePortfolioGoals().catch((error: unknown) => {
     console.error("portfolio metrika goal", error);
   });
@@ -310,10 +358,21 @@ function sesGoalName(): string {
   return METRIKA_GOAL_RE.test(goal) ? goal : "ses_bot_lead";
 }
 
+function sesCallGoalName(): string {
+  const goal = (process.env.SES_METRIKA_CALL_GOAL ?? "ses_bot_call").trim();
+  return METRIKA_GOAL_RE.test(goal) ? goal : "ses_bot_call";
+}
+
 async function ensureSesGoal(): Promise<void> {
   const token = (process.env.SES_METRIKA_TOKEN ?? "").trim();
   if (!token) return;
   await ensureGoal(SES_METRIKA_COUNTER, token, sesGoalName());
+}
+
+async function ensureSesCallGoal(): Promise<void> {
+  const token = (process.env.SES_METRIKA_TOKEN ?? "").trim();
+  if (!token) return;
+  await ensureGoal(SES_METRIKA_COUNTER, token, sesCallGoalName());
 }
 
 async function ensurePortfolioGoals(): Promise<void> {
@@ -349,6 +408,10 @@ async function ensureGoal(counter: number, token: string, goal: string): Promise
 
 async function uploadSesGoal(clientId: string, yclid: string, token: string, goal: string): Promise<boolean> {
   return uploadOfflineGoal(SES_METRIKA_COUNTER, clientId, yclid, token, goal, "ses.csv");
+}
+
+async function uploadSesCallGoal(clientId: string, yclid: string, token: string, goal: string): Promise<boolean> {
+  return uploadOfflineGoal(SES_METRIKA_COUNTER, clientId, yclid, token, goal, "ses-call.csv");
 }
 
 async function uploadOfflineGoal(
@@ -414,6 +477,23 @@ function sesPayloadOf(secret: string, payload: string): { clientId: string; ycli
   if (parts[2] && !clientId) return null;
   if (parts[3] && !yclid) return null;
   if (sesPayload(secret, clientId, yclid) !== payload) return null;
+  return { clientId, yclid };
+}
+
+function sesCallPayload(secret: string, clientId: string, yclid: string): string {
+  const sig = createHmac("sha256", secret).update(`call\n${clientId}\n${yclid}`).digest("hex").slice(0, 16);
+  return `c.${sig}.${clientId}.${yclid}`;
+}
+
+function sesCallPayloadOf(secret: string, payload: string): { clientId: string; yclid: string } | null {
+  const parts = payload.split(".");
+  if (parts.length !== 4 || parts[0] !== "c") return null;
+  const clientId = metrikaDigits(parts[2]);
+  const yclid = metrikaDigits(parts[3]);
+  if (!clientId && !yclid) return null;
+  if (parts[2] && !clientId) return null;
+  if (parts[3] && !yclid) return null;
+  if (sesCallPayload(secret, clientId, yclid) !== payload) return null;
   return { clientId, yclid };
 }
 
@@ -502,14 +582,15 @@ async function fanout(
   res: ServerResponse,
   corsHeaders: Record<string, string>,
   admins: number[],
-  send: (userId: number, text: string, link?: string) => Promise<boolean>,
+  send: (userId: number, text: string, link?: string, callback?: string, callbackText?: string) => Promise<boolean>,
   text: string,
   link?: string,
   callback?: string,
+  callbackText?: string,
 ): Promise<void> {
   for (const userId of admins) {
     try {
-      if (!(await send(userId, text, callback ?? link))) {
+      if (!(await send(userId, text, link, callback, callbackText))) {
         reply(res, 502, { ok: false, error: "Max failed", code: "max_failed" }, corsHeaders);
         return;
       }
@@ -544,6 +625,7 @@ function commandOf(update: unknown): { userId: number; command: string; bot: boo
 export function createLeads(deps: LeadDeps = {}) {
   const now = deps.now ?? Date.now;
   const sesHits = new Map<string, Hit>();
+  const sesPhoneHits = new Map<string, Hit>();
   const portfolioHits = new Map<string, Hit>();
   const sesToken = deps.ses?.token ?? process.env.SES_MAX_BOT_TOKEN ?? "";
   const portfolioToken = deps.portfolio?.token ?? process.env.PORTFOLIO_MAX_BOT_TOKEN ?? "";
@@ -555,11 +637,22 @@ export function createLeads(deps: LeadDeps = {}) {
   const metrikaGoal = METRIKA_GOAL_RE.test((deps.metrikaGoal ?? process.env.SES_METRIKA_GOAL ?? "ses_bot_lead").trim())
     ? (deps.metrikaGoal ?? process.env.SES_METRIKA_GOAL ?? "ses_bot_lead").trim()
     : "ses_bot_lead";
+  const metrikaCallGoal = METRIKA_GOAL_RE.test(
+    (deps.metrikaCallGoal ?? process.env.SES_METRIKA_CALL_GOAL ?? "ses_bot_call").trim(),
+  )
+    ? (deps.metrikaCallGoal ?? process.env.SES_METRIKA_CALL_GOAL ?? "ses_bot_call").trim()
+    : "ses_bot_call";
   const portfolioMetrikaToken = (deps.portfolioMetrikaToken ?? process.env.PORTFOLIO_METRIKA_TOKEN ?? "").trim();
   const uploadMetrika =
     deps.uploadMetrika ??
     ((visitor: { clientId: string; yclid: string }) =>
       metrikaToken ? uploadSesGoal(visitor.clientId, visitor.yclid, metrikaToken, metrikaGoal) : Promise.resolve(false));
+  const uploadCallMetrika =
+    deps.uploadCallMetrika ??
+    ((visitor: { clientId: string; yclid: string }) =>
+      metrikaToken
+        ? uploadSesCallGoal(visitor.clientId, visitor.yclid, metrikaToken, metrikaCallGoal)
+        : Promise.resolve(false));
   const uploadPortfolioMetrika =
     deps.uploadPortfolioMetrika ??
     ((visitor: { clientId: string; yclid: string; goal: string }) =>
@@ -570,10 +663,12 @@ export function createLeads(deps: LeadDeps = {}) {
   const sentMarks = new Set<string>();
   const sendSes =
     deps.ses?.send ??
-    ((userId: number, text: string, callback?: string) => sendLead(sesToken, userId, text, undefined, callback));
+    ((userId: number, text: string, link?: string, callback?: string, callbackText?: string) =>
+      sendLead(sesToken, userId, text, link, callback, callbackText));
   const sendPortfolio =
     deps.portfolio?.send ??
-    ((userId: number, text: string, callback?: string) => sendLead(portfolioToken, userId, text, undefined, callback));
+    ((userId: number, text: string, link?: string, callback?: string, callbackText?: string) =>
+      sendLead(portfolioToken, userId, text, link, callback, callbackText));
 
   return async function handleLeads(
     req: IncomingMessage,
@@ -583,6 +678,7 @@ export function createLeads(deps: LeadDeps = {}) {
   ): Promise<boolean> {
     const method = req.method ?? "GET";
     const ses = url.pathname === "/api/lead/ses";
+    const sesPhone = url.pathname === "/api/lead/ses/phone";
     const portfolio = url.pathname === "/api/lead/portfolio";
     const sesHook = url.pathname === "/api/lead/ses/webhook";
     const portfolioHook = url.pathname === "/api/lead/portfolio/webhook";
@@ -599,7 +695,7 @@ export function createLeads(deps: LeadDeps = {}) {
       return true;
     }
 
-    if (!ses && !portfolio && !sesHook && !portfolioHook) return false;
+    if (!ses && !sesPhone && !portfolio && !sesHook && !portfolioHook) return false;
 
     if (sesHook || portfolioHook) {
       if (method !== "POST") return false;
@@ -619,6 +715,7 @@ export function createLeads(deps: LeadDeps = {}) {
         if (!admins.includes(pressed.userId)) note = "Нет доступа";
         else if (sesHook) {
           const mark = sesSecret ? sesPayloadOf(sesSecret, pressed.payload) : null;
+          const callMark = !mark && sesSecret ? sesCallPayloadOf(sesSecret, pressed.payload) : null;
           if (mark) {
             const key = `ses:${mark.clientId}:${mark.yclid}`;
             if (sentMarks.has(key)) {
@@ -631,6 +728,24 @@ export function createLeads(deps: LeadDeps = {}) {
                 if (ok) {
                   sentMarks.add(key);
                   note = "Отправлено в Метрику";
+                  sent = true;
+                } else note = "Метрика не приняла цель";
+              } catch {
+                note = "Метрика недоступна";
+              }
+            }
+          } else if (callMark) {
+            const key = `ses-call:${callMark.clientId}:${callMark.yclid}`;
+            if (sentMarks.has(key)) {
+              note = "Цель звонка уже отправлена";
+              sent = true;
+            } else if (!metrikaToken && !deps.uploadCallMetrika) note = "Метрика не настроена";
+            else {
+              try {
+                const ok = await uploadCallMetrika(callMark);
+                if (ok) {
+                  sentMarks.add(key);
+                  note = "Цель звонка отправлена";
                   sent = true;
                 } else note = "Метрика не приняла цель";
               } catch {
@@ -685,7 +800,7 @@ export function createLeads(deps: LeadDeps = {}) {
       return true;
     }
 
-    const allowed = ses ? SES_ORIGINS : PORTFOLIO_ORIGINS;
+    const allowed = ses || sesPhone ? SES_ORIGINS : PORTFOLIO_ORIGINS;
     const origin = typeof req.headers.origin === "string" ? req.headers.origin : "";
     const headers = cors(origin, allowed);
     if (method === "OPTIONS") {
@@ -698,9 +813,9 @@ export function createLeads(deps: LeadDeps = {}) {
       return true;
     }
 
-    const token = ses ? sesToken : portfolioToken;
-    const admins = ses ? sesAdmins : portfolioAdmins;
-    const send = ses ? sendSes : sendPortfolio;
+    const token = ses || sesPhone ? sesToken : portfolioToken;
+    const admins = ses || sesPhone ? sesAdmins : portfolioAdmins;
+    const send = ses || sesPhone ? sendSes : sendPortfolio;
     if (!token || admins.length === 0) {
       reply(res, 500, { ok: false, error: "Server misconfigured", code: "misconfigured" }, headers);
       return true;
@@ -725,6 +840,33 @@ export function createLeads(deps: LeadDeps = {}) {
       const callback =
         sesSecret && (lead.clientId || lead.yclid) ? sesPayload(sesSecret, lead.clientId, lead.yclid) : undefined;
       await fanout(res, headers, admins, send, sesText(lead), undefined, callback);
+      return true;
+    }
+
+    if (sesPhone) {
+      const click = parseSesPhoneClick(data);
+      if (!click) {
+        reply(res, 400, { ok: false, error: "clientId or yclid required", code: "validation" }, headers);
+        return true;
+      }
+      if (!allow(sesPhoneHits, ip, now())) {
+        reply(res, 429, { ok: false, error: "Too many requests", code: "rate_limited" }, headers);
+        return true;
+      }
+      const callback =
+        sesSecret && (click.clientId || click.yclid)
+          ? sesCallPayload(sesSecret, click.clientId, click.yclid)
+          : undefined;
+      await fanout(
+        res,
+        headers,
+        admins,
+        send,
+        sesPhoneClickText(click),
+        undefined,
+        callback,
+        "Отправить цель звонка",
+      );
       return true;
     }
 
