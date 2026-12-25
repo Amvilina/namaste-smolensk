@@ -448,19 +448,37 @@ async function uploadOfflineGoal(
   goal: string,
   fileName: string,
 ): Promise<boolean> {
-  const yclidFirst = Boolean(yclid);
-  const idCol = yclidFirst ? "Yclid" : "ClientId";
-  const idValue = yclidFirst ? yclid : clientId;
-  const type = yclidFirst ? "YCLID" : "CLIENT_ID";
+  if (!clientId && !yclid) return false;
+  const cols: string[] = [];
+  const vals: string[] = [];
+  if (clientId) {
+    cols.push("ClientId");
+    vals.push(clientId);
+  }
+  if (yclid) {
+    cols.push("Yclid");
+    vals.push(yclid);
+  }
   const dateTime = Math.floor(Date.now() / 1000) - 2;
-  const csv = `${idCol},Target,DateTime\n${idValue},${goal},${dateTime}\n`;
+  cols.push("Target", "DateTime");
+  vals.push(goal, String(dateTime));
+  const type = clientId ? "CLIENT_ID" : "YCLID";
+  const csv = `${cols.join(",")}\n${vals.join(",")}\n`;
   const form = new FormData();
   form.append("file", new Blob([csv], { type: "text/csv" }), fileName);
   const response = await fetch(
     `${METRIKA_API}/management/v1/counter/${counter}/offline_conversions/upload?client_id_type=${type}`,
     { method: "POST", headers: { Authorization: `OAuth ${token}` }, body: form },
   );
-  return response.ok;
+  if (!response.ok) return false;
+  const raw = await response.text();
+  try {
+    const data = JSON.parse(raw) as { uploading?: { line_quantity?: number } };
+    if (typeof data.uploading?.line_quantity === "number" && data.uploading.line_quantity < 1) return false;
+  } catch {
+    /* HTTP 200 already means the file was accepted */
+  }
+  return true;
 }
 
 async function answerCallback(
@@ -816,7 +834,10 @@ export function createLeads(deps: LeadDeps = {}) {
           ? { text: sent ? pressed.text.replace(/\n\nОшибка: [^\n]*$/, "") : withLeadError(pressed.text, note), clearButtons: sent }
           : undefined;
         try {
-          await replyCallback(token, pressed.callbackId, sent ? note : `Ошибка: ${note}`, message);
+          if (!(await replyCallback(token, pressed.callbackId, sent ? note : `Ошибка: ${note}`, message))) {
+            plain(res, 502, "failed");
+            return true;
+          }
         } catch {
           plain(res, 502, "failed");
           return true;
