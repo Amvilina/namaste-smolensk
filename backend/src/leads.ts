@@ -1,7 +1,8 @@
 import { createHmac } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 
-const MAX_API = "https://platform-api.max.ru";
+const MAX_API_HOSTS = ["https://platform-api2.max.ru", "https://platform-api.max.ru"] as const;
+const MAX_SECRET_RE = /^[A-Za-z0-9_-]{5,256}$/;
 const WINDOW_MS = 60_000;
 const MAX_LEADS = 5;
 const MIN_DWELL_MS = 10_000;
@@ -292,6 +293,18 @@ function portfolioText(name: string, phone: string, source: string, message: str
   return lines.join("\n").slice(0, 4000);
 }
 
+async function maxRequest(pathAndQuery: string, init: RequestInit): Promise<Response> {
+  let lastError: unknown;
+  for (const host of MAX_API_HOSTS) {
+    try {
+      return await fetch(`${host}${pathAndQuery}`, init);
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error("max unavailable");
+}
+
 async function sendLead(
   token: string,
   userId: number,
@@ -300,8 +313,6 @@ async function sendLead(
   callback?: string,
   callbackText = "Отправить в Метрику",
 ): Promise<boolean> {
-  const endpoint = new URL("/messages", MAX_API);
-  endpoint.searchParams.set("user_id", String(userId));
   const body: { text: string; attachments?: unknown[] } = { text };
   if (link) {
     body.attachments = [
@@ -318,12 +329,38 @@ async function sendLead(
       },
     ];
   }
-  const response = await fetch(endpoint, {
+  const response = await maxRequest(`/messages?user_id=${encodeURIComponent(String(userId))}`, {
     method: "POST",
     headers: { Authorization: token, "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
   return response.ok;
+}
+
+async function subscribeLeadBot(token: string, secret: string, hook: string): Promise<void> {
+  if (!MAX_SECRET_RE.test(secret)) {
+    console.error("lead subscribe", hook, "bad secret");
+    return;
+  }
+  const response = await maxRequest("/subscriptions", {
+    method: "POST",
+    headers: { Authorization: token, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      url: hook,
+      update_types: ["message_created", "message_callback"],
+      secret,
+    }),
+  });
+  const raw = await response.text();
+  let failed = !response.ok;
+  try {
+    const data = JSON.parse(raw) as { success?: boolean };
+    if (data.success === false) failed = true;
+  } catch {
+    /* keep HTTP status */
+  }
+  if (failed) console.error("lead subscribe", hook, response.status, raw.slice(0, 200));
+  else console.log("lead subscribe", hook, "ok");
 }
 
 export function subscribeLeads(): void {
@@ -333,16 +370,8 @@ export function subscribeLeads(): void {
   ] as const;
   for (const [token, secret, hook] of bots) {
     if (!token || !secret || !hook) continue;
-    void fetch(new URL("/subscriptions", MAX_API), {
-      method: "POST",
-      headers: { Authorization: token, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        url: hook,
-        update_types: ["message_created", "message_callback"],
-        secret,
-      }),
-    }).catch((error: unknown) => {
-      console.error("lead subscribe", error);
+    void subscribeLeadBot(token, secret, hook).catch((error: unknown) => {
+      console.error("lead subscribe", hook, error);
     });
   }
   void ensureSesGoal().catch((error: unknown) => {
@@ -487,14 +516,12 @@ async function answerCallback(
   notification: string,
   message?: { text: string; clearButtons: boolean },
 ): Promise<boolean> {
-  const endpoint = new URL("/answers", MAX_API);
-  endpoint.searchParams.set("callback_id", callbackId);
   const body: { notification: string; message?: { text: string; attachments?: unknown[] } } = { notification };
   if (message) {
     body.message = { text: message.text };
     if (message.clearButtons) body.message.attachments = [];
   }
-  const response = await fetch(endpoint, {
+  const response = await maxRequest(`/answers?callback_id=${encodeURIComponent(callbackId)}`, {
     method: "POST",
     headers: { Authorization: token, "Content-Type": "application/json" },
     body: JSON.stringify(body),
@@ -568,7 +595,7 @@ function callbackOf(
 ): { callbackId: string; payload: string; userId: number; bot: boolean; text: string } | null {
   if (!update || typeof update !== "object") return null;
   const root = update as Record<string, unknown>;
-  if (root.update_type !== "message_callback") return null;
+  if (root.update_type && root.update_type !== "message_callback") return null;
   const callback = root.callback;
   if (!callback || typeof callback !== "object") return null;
   const row = callback as Record<string, unknown>;
@@ -758,10 +785,13 @@ export function createLeads(deps: LeadDeps = {}) {
       const token = sesHook ? sesToken : portfolioToken;
       const send = sesHook ? sendSes : sendPortfolio;
       if (!secret || req.headers["x-max-bot-api-secret"] !== secret) {
+        console.error("lead webhook forbidden", url.pathname);
         plain(res, 403, "forbidden");
         return true;
       }
       const update = await readJson(req);
+      const updateType = update && typeof update === "object" ? String((update as Record<string, unknown>).update_type ?? "") : "";
+      console.log("lead webhook", url.pathname, updateType || "unknown");
       const pressed = callbackOf(update);
       if (pressed && !pressed.bot && token) {
         const admins = sesHook ? sesAdmins : portfolioAdmins;
