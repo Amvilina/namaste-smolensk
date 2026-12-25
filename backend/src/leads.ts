@@ -478,21 +478,11 @@ async function uploadOfflineGoal(
   fileName: string,
 ): Promise<boolean> {
   if (!clientId && !yclid) return false;
-  const cols: string[] = [];
-  const vals: string[] = [];
-  if (clientId) {
-    cols.push("ClientId");
-    vals.push(clientId);
-  }
-  if (yclid) {
-    cols.push("Yclid");
-    vals.push(yclid);
-  }
-  const dateTime = Math.floor(Date.now() / 1000) - 2;
-  cols.push("Target", "DateTime");
-  vals.push(goal, String(dateTime));
-  const type = clientId ? "CLIENT_ID" : "YCLID";
-  const csv = `${cols.join(",")}\n${vals.join(",")}\n`;
+  const idCol = yclid ? "Yclid" : "ClientId";
+  const idValue = yclid || clientId;
+  const type = yclid ? "YCLID" : "CLIENT_ID";
+  const dateTime = Math.floor(Date.now() / 1000);
+  const csv = `${idCol},Target,DateTime\n${idValue},${goal},${dateTime}\n`;
   const form = new FormData();
   form.append("file", new Blob([csv], { type: "text/csv" }), fileName);
   const response = await fetch(
